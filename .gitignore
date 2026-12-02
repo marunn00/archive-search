@@ -1,0 +1,27 @@
+# Python & 가상환경
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.ruff_cache/
+.pytest_cache/
+
+# 로컬 실행 데이터·색인 DB·미디어 (용량 초과 및 원본 보호)
+data/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+
+# OS·편집기·로컬 도구 설정
+.DS_Store
+Thumbs.db
+.env
+.env.*
+*.log
+.cursor/
+.cursorignore
+_external_refs/
+_scaffold/

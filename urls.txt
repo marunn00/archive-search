@@ -1,0 +1,4 @@
+# 한 줄에 URL 하나. 실행: .venv/bin/python ingest.py urls.txt   (라이선스는 팀에서 확인 후 교체)
+https://www.youtube.com/watch?v=KERFAA2Yxyg
+https://www.youtube.com/watch?v=dI40tVikLrM
+https://www.youtube.com/watch?v=XdZw5TZq1Z8

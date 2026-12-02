@@ -1,0 +1,16 @@
+streamlit
+yt-dlp
+imageio-ffmpeg
+kiwipiepy
+numpy
+mlx-whisper; sys_platform == "darwin" and platform_machine == "arm64"
+sentence-transformers
+ocrmac; sys_platform == "darwin"
+torch
+transformers
+pillow
+scipy
+pyobjc-framework-Vision; sys_platform == "darwin"
+# 화면 시각 감사(ui_audit.py) 전용. 브라우저는 '.venv/bin/python -m playwright install chromium-headless-shell'로 따로 받는다
+playwright
+
