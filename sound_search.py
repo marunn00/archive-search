@@ -527,11 +527,12 @@ def search_events(con, labels, top_k=10, video_ids=None, min_score=None):
             "total_hits": len(rows), "elapsed_ms": round((time.time() - t0) * 1000, 1), "results": results}
 
 
-def search_by_sound_text(con, query, top_k=10, video_ids=None):
+def search_by_sound_text(con, query, top_k=10, video_ids=None, groups=None):
     """한국어 소리 묘사(예: '박수 소리', '사이렌 울리는 장면') 또는 영어 묘사로 방송 구간 검색.
-    1순위 근거는 AST 이벤트(정밀), CLAP 텍스트→소리 유사도는 순위 보강과 이벤트 미검출 시 참고 후보."""
+    1순위 근거는 AST 이벤트(정밀), CLAP 텍스트→소리 유사도는 순위 보강과 이벤트 미검출 시 참고 후보.
+    groups를 주면 질의에서 소리 묶음을 다시 찾지 않고 그 묶음만 쓴다(라우터가 말소리·부정된 소리를 이미 걸러 낸 경우)."""
     t0 = time.time()
-    groups = match_sound_groups(query)
+    groups = match_sound_groups(query) if groups is None else list(groups)
     latin = re.sub(r"[^A-Za-z ]", "", query).strip()
     prompts = [p for g in groups for p in SOUND_GROUPS[g]["en"]]
     if not prompts and len(latin) >= 3 and not re.search(r"[가-힣]", query):
@@ -541,10 +542,12 @@ def search_by_sound_text(con, query, top_k=10, video_ids=None):
         return _no_match(query, "sound_text", f"소리 사전에 없는 표현입니다. 이런 소리를 찾을 수 있습니다: {examples} (영어 묘사도 가능)", t0,
                          groups=[])
 
+    # 무음 구간은 CLAP 창(무음 창은 -1로 제외)으로 확인할 수 없고, 겹친 비무음 창의 묘사 유사도는 무음의 반대 근거다
+    clap_prompts = [p for g in groups if g != SILENCE_LABEL for p in SOUND_GROUPS[g]["en"]] if groups else prompts
     cache = _load_emb_cache(con)
     clap_sim = None
-    if cache.get("mat") is not None:
-        tv = encode_clap_text(prompts)
+    if clap_prompts and cache.get("mat") is not None:
+        tv = encode_clap_text(clap_prompts)
         clap_sim = (cache["mat"] @ tv.T).max(axis=1)
         clap_sim[cache["silent"]] = -1.0
         if video_ids:
@@ -565,7 +568,7 @@ def search_by_sound_text(con, query, top_k=10, video_ids=None):
             sql += f" AND video_id IN ({','.join('?' * len(video_ids))})"
             params += list(video_ids)
         for r in con.execute(sql, params):
-            c = clap_in(r["video_id"], r["start"], r["end"])
+            c = 0.0 if g == SILENCE_LABEL else clap_in(r["video_id"], r["start"], r["end"])
             cands.append(_card(
                 r["video_id"], r["start"], r["end"], 0.7 * r["score"] + 0.3 * max(0.0, c),
                 f"소리 이벤트 · {r['label']}",
@@ -594,7 +597,8 @@ def search_by_sound_text(con, query, top_k=10, video_ids=None):
                                        f"CLAP 텍스트→소리 유사도 {float(clap_sim[i]):.2f} (이벤트 태깅 미검출 · 직접 들어 확인)",
                                        needs_review=True, clap_sim=round(float(clap_sim[i]), 3)))
 
-    cands.sort(key=lambda r: -r["score"])
+    # 정적 이벤트는 점수가 전부 같아(무음은 확률이 아닌 1.0) 구분 근거가 길이뿐이므로 같은 점수면 긴 구간을 앞세운다
+    cands.sort(key=lambda r: (-r["score"], -(r["end"] - r["start"])))
     results = cands[:top_k]
     vision_search._enrich_media_results(con, results)
     return {"query": query, "mode": "sound_text", "status": status, "groups": groups, "prompts": prompts,

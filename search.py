@@ -7,6 +7,7 @@
 import math
 import re
 import time
+import zlib
 
 import numpy as np
 
@@ -19,7 +20,14 @@ STOP = {
     "보여주", "보여줘", "보이", "말하", "말한", "하", "때", "관련", "내용", "얘기", "이야기", "언급",
     "있", "되", "좀", "그", "이", "저", "수", "다", "전부", "모두", "목록", "대해", "대한", "위해",
     "크", "크게", "많이", "매우", "아주", "정말", "가장",
+    # 검색 대상이 아니라 찾는 단위·위치를 가리키는 지시어(원문에 거의 없어 적용 범위만 깎음)
+    "발언", "화면", "슬라이드", "자막", "하단", "구간", "함께", "이나", "대목", "컷", "뜬", "순간", "글자", "설명",
+    "없이", "길게", "이어지",
 }
+# 화면 글자(OCR) 요청 표현: '화면에 ~ 글자 뜬/나온'처럼 사이에 내용어가 끼어도 인정
+SCREEN_TEXT = re.compile(
+    r"화면\s*글자|하단\s*자막|자막에\s*뜬|화면에\s*뜬|OCR|화면에\s*[^,.?!]*?(?:글자|자막)\s*(?:이|가)?\s*(?:뜬|떠|나온|나오는)", re.I)
+DIGIT_KO = str.maketrans("0123456789", "영일이삼사오육칠팔구")
 USAGE_CAUTION_TERMS = ("자료화면", "화면 제공", "화면제공", "사진 제공", "영상 제공", "제공:", "출처:")
 
 GAP = 4.0
@@ -32,6 +40,74 @@ FACET_GAP_MIN = 0.028
 
 _vec_cache = {"n": -1, "db_id": None}
 _facet_cache = {"n": -1, "db_id": None}
+_vocab_cache = {"n": -1, "db_id": None, "jamo": {}}
+
+
+def _jamo(word):
+    out = []
+    for ch in word.translate(DIGIT_KO):
+        c = ord(ch) - 0xAC00
+        if 0 <= c < 11172:
+            out += [c // 588, 19 + (c % 588) // 28] + ([40 + c % 28] if c % 28 else [])
+        else:
+            out.append(ch)
+    return out
+
+
+def _vowel_or_final(x):
+    return isinstance(x, int) and x >= 19
+
+
+def _within_edit(a, b, k):
+    """자모열이 같거나(k=0), 모음·받침 자모 1개만 다른(k=1) 경우. 초성이 다르면 다른 낱말이지 ASR 오인식이 아니다."""
+    if a == b:
+        return True
+    if k == 0 or abs(len(a) - len(b)) > 1:
+        return False
+    i = next((n for n in range(min(len(a), len(b))) if a[n] != b[n]), min(len(a), len(b)))
+    if len(a) == len(b):
+        return a[i + 1:] == b[i + 1:] and _vowel_or_final(a[i]) and _vowel_or_final(b[i])
+    short, long_ = (a, b) if len(a) < len(b) else (b, a)
+    return short[i:] == long_[i + 1:] and _vowel_or_final(long_[i])
+
+
+def _vocab(con):
+    n = con.execute("SELECT COUNT(*) FROM segment").fetchone()[0]
+    if _vocab_cache["n"] != n or _vocab_cache["db_id"] != _db_id(con):
+        words = set()
+        for (m,) in con.execute("SELECT morph FROM segment"):
+            words.update(w for w in (m or "").split() if len(w) >= 2)
+        _vocab_cache.update(n=n, db_id=_db_id(con), jamo={w: _jamo(w) for w in words})
+    return _vocab_cache["jamo"]
+
+
+def sound_alike(con, tok, limit=5):
+    """색인에 없는 질의어의 ASR 오인식 후보: 숫자를 한글 읽기로 바꿔 같은 소리(2음절)이거나 모음·받침 자모 1개 차이(3음절 이상)인 색인 어휘.
+    제외: 숫자가 든 쪽은 읽기가 정확히 같을 때만(오천만→5천만 허용, →2천만 제외), 조사·어미가 붙은 어절(한국인→한국은)."""
+    q = _jamo(tok)
+    if len(q) < 4:
+        return []
+    has_digit = any(c.isdigit() for c in tok)
+    out = []
+    for w, j in _vocab(con).items():
+        k = 1 if len(tok) >= 3 and not has_digit and not any(c.isdigit() for c in w) else 0
+        if w != tok and _within_edit(q, j, k):
+            out.append(w)
+    out = sorted(w for w in out if not _ends_with_particle(w))
+    return out[:limit]
+
+
+def _ends_with_particle(word):
+    last = index.kiwi().tokenize(word)[-1]
+    return last.tag.startswith(("J", "E"))
+
+
+def is_repetition_hallucination(text):
+    """Whisper가 무음·음악 구간에 같은 말을 되풀이해 적는 환각: 압축비 2.4 초과(Whisper 기본 기준) 또는 6단어 이상 중 고유 단어 30% 이하."""
+    words = text.split()
+    raw = text.encode()
+    return (len(words) >= 6 and len(set(words)) / len(words) <= 0.3) or (
+        len(raw) >= 60 and len(raw) / len(zlib.compress(raw)) > 2.4)
 
 
 def invalidate_caches():
@@ -115,8 +191,12 @@ def parse_query(q):
 def query_tokens(q):
     toks, words = index.morph_tokens(q)
     out = []
+    # 불용어 형태소에 조사가 붙은 어절('슬라이드와'·'발언이')도 같은 지시어이므로 함께 버린다
+    stopped = [t for t in toks if t in STOP and len(t) >= 2]
     for t in toks + [w for w in words if len(w) >= 2]:
         if t in STOP or (len(t) < 2 and not re.match(r"[a-z0-9]", t)):
+            continue
+        if any(t != s and t.startswith(s) for s in stopped):
             continue
         if any(t != o and t.startswith(o) for o in out):
             continue
@@ -167,7 +247,7 @@ def analyze_query(con, query, facet_filters=None, tracks=None, within_min=None, 
     sense = "any"
     inferred_tracks = list(tracks) if tracks else None
     if not inferred_tracks:
-        if re.search(r"화면\s*글자|하단\s*자막|자막에\s*뜬|화면에\s*뜬|OCR", query, re.I):
+        if SCREEN_TEXT.search(query):
             sense = "screen_text"
             inferred_tracks = ["ocr"]
             # '하단 자막에 뜬' 같은 채널 지시어는 찾을 단어가 아니므로 토큰화 전에 제거
@@ -444,11 +524,19 @@ def search(
         idf[t] = math.log((n_all + 1) / (len(ids) + 0.5)) + 1.0
         for sid in ids:
             cand.setdefault(sid, 0.0)
+        if not ids:
+            for w in sound_alike(con, t):
+                expanded.setdefault(w, {"weight": 0.8, "via": t, "facet": "sound_alike"})
 
     # 2. 별칭·의역 확장어 FTS 검색
     exp_ids_by_canon = {}
+    sibling_terms = {}
+    for r in con.execute("SELECT term, canonical FROM alias"):
+        if len(r["term"]) >= 2 and " " not in r["term"]:
+            sibling_terms.setdefault(r["canonical"], []).append(r["term"])
     for canon, info in expanded.items():
-        c_toks = query_tokens(canon) or [canon]
+        # 표준어의 다른 별칭('고령자'→노인→'어르신')으로 적힌 원문도 같은 개념이므로 함께 찾는다
+        c_toks = list(dict.fromkeys(t for w in [canon, *sibling_terms.get(canon, [])] for t in (query_tokens(w) or [w])))
         c_ids = set()
         for ct in c_toks:
             c_ids.update(r[0] for r in con.execute("SELECT rowid FROM fts WHERE fts MATCH ?", (_fts_quote(ct) + "*",)))
@@ -538,6 +626,7 @@ def search(
     ]
 
     # 5. 선행 필터(Selection Pushdown — 병합 전 적용!)
+    segs = [s for s in segs if not (s["track"] == "asr" and is_repetition_hallucination(s["text"]))]
     if video_ids:
         segs = [s for s in segs if s["video_id"] in video_ids]
     if plan["tracks"]:
@@ -676,7 +765,11 @@ def search(
     # 최종 상태 판정(부재 질문 거짓 적중 억제 강화)
     best = results[0] if results else None
     zero_df_tokens = [t for t in toks if token_df.get(t, 0) == 0 and not any(t in expanded[c_]["via"].lower() for c_ in expanded)]
-    unmatched_req_facets = [f for f in plan["query_facets"] if f not in matched_facets]
+    # ASR 오인식(예: 소방관→수방관)으로 개체 태그가 빠진 축은, 1위 결과가 그 단어의 발음 유사어로 맞았으면 충족으로 본다
+    alike_via = {expanded[w]["via"] for w in (best["matched"] if best else [])
+                 if expanded.get(w, {}).get("facet") == "sound_alike"}
+    unmatched_req_facets = [f for f in plan["query_facets"]
+                            if f not in matched_facets and not set(plan["query_facets"][f]) <= alike_via]
     has_missing_rare = len(toks) >= 2 and len(zero_df_tokens) > 0 and best is not None and best["coverage"] < 0.55 and best["facet_score"] < 0.7
 
     if not best:
