@@ -62,3 +62,71 @@ with right:
     st.dataframe([dict(x) for x in con.execute(
         "SELECT created_at, action, query, video_id, start, new_text FROM feedback ORDER BY fb_id DESC LIMIT 40")],
         width="stretch", height=300, hide_index=True)
+
+st.divider()
+st.subheader("프로바이더 상태 & 통합 v2 평가 (gold_set_v2.csv)")
+tab_prov, tab_cache, tab_v2 = st.tabs(["프로바이더 상태", "벤치·평가 요약", "통합 v2 채점"])
+
+with tab_prov:
+    import providers
+    st.dataframe(
+        [{"프로바이더": p["name"], "상태": "연결됨" if p["configured"] else "키 없음", "환경변수": p["env_key"],
+          "역할": p["role"], "모델": ", ".join(p["models"]) if isinstance(p["models"], (list, tuple)) else str(p["models"])}
+         for p in providers.provider_status()],
+        width="stretch", hide_index=True,
+    )
+
+with tab_cache:
+    import json
+    data_dir = Path(__file__).resolve().parent.parent / "data"
+    for sub, label in (("bench", "모델 벤치"), ("eval", "통합 평가")):
+        files = sorted((data_dir / sub).glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)[:20]
+        st.markdown(f"**{label}** ({len(files)}건)")
+        if not files:
+            st.caption("저장된 결과가 없습니다.")
+            continue
+        pick = st.selectbox("파일", files, key=f"cache_{sub}", format_func=lambda p: p.name)
+        try:
+            blob = json.loads(pick.read_text(encoding="utf-8"))
+        except Exception as e:
+            st.error(f"읽기 실패: {str(e)[:160]}")
+            continue
+        summary = blob.get("summary") if isinstance(blob, dict) else None
+        if isinstance(summary, dict):
+            st.dataframe([{"항목": k, "값": v if isinstance(v, (int, float, str)) else json.dumps(v, ensure_ascii=False)[:120]}
+                          for k, v in summary.items()], width="stretch", hide_index=True)
+        elif isinstance(blob, dict):
+            st.dataframe([{"항목": k, "값": v if isinstance(v, (int, float, str)) else f"{type(v).__name__} {len(v) if hasattr(v, '__len__') else ''}"}
+                          for k, v in blob.items()], width="stretch", hide_index=True)
+        else:
+            st.caption(f"{type(blob).__name__} {len(blob)}건")
+
+with tab_v2:
+    st.caption("gold_set_v2.csv를 통합 검색(router.unified_search)으로 채점합니다. 검색 결과 DB는 읽기만 합니다.")
+    if st.button("통합 v2 채점 실행", key="v2_run_btn"):
+        import eval_v2
+        import router
+        warm_models()
+        gpath = Path(__file__).resolve().parent.parent / "gold_set_v2.csv"
+        v2rows = list(csv.DictReader(open(gpath, encoding="utf-8-sig"))) if gpath.exists() else []
+        if not v2rows:
+            st.warning("gold_set_v2.csv 행이 없습니다.")
+        else:
+            out, pos, h1, h5, mrr, neg, neg_ok = [], 0, 0, 0, 0.0, 0, 0
+            with st.spinner(f"{len(v2rows)}문항 채점 중…"):
+                for r in v2rows:
+                    j = eval_v2.judge(r, router.unified_search(con, r["query"], top_k=10))
+                    if j["kind"] == "positive":
+                        pos += 1
+                        h1 += int(j["hit1"])
+                        h5 += int(j["hit5"])
+                        mrr += j["rr"]
+                        ok = j["hit5"]
+                    else:
+                        neg += 1
+                        neg_ok += int(j["pass"])
+                        ok = j["pass"]
+                    out.append({"ID": r["id"], "유형": r["type"], "질문": r["query"][:40], "판정": j["status"],
+                                "순위": j.get("rank") or "-", "tIoU": j.get("tiou", "-"), "통과": "O" if ok else "X"})
+            st.success(f"Hit@1 {h1}/{pos} · Hit@5 {h5}/{pos} · MRR {mrr / max(pos, 1):.3f} · 부재·금지 통과 {neg_ok}/{neg}")
+            st.dataframe(out, width="stretch", hide_index=True)

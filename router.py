@@ -9,6 +9,7 @@
 import re
 import time
 
+import decision_layers
 import scene_index
 import search as text_search
 import sound_search
@@ -20,7 +21,18 @@ AUDIBLE_VERBS = re.compile(r"나오|흐르|깔리|터지|울리|들리|이어지
 # 화면 색인에 해당 동작 인식이 없어 소리로만 확인되는 묶음: '기침하는 장면'·'박수' 한 단어도 소리 요청으로 본다
 AUDIBLE_ONLY = {"음악", "노래", "박수", "웃음", "환호·함성", "사이렌·경보", "전화벨", "종소리·차임", "울음", "기침·헛기침",
                 "폭발·총성", "정적(무음)"}
-VISUAL_CUES = re.compile(r"화면|장면|모습|보이|사진|그림|클로즈업|비춰|비치")
+VISUAL_CUES = re.compile(
+    r"화면|장면|모습|보이|사진|그림|클로즈업|비춰|비치|연단에서|"
+    r"(?:정장|양복|옷|셔츠|유니폼|제복|한복|외투|자켓|코트)(?:을|를)?\s*입은|"
+    r"손을\s*들고|들고\s*서|서\s*있|앉아\s*있|불타는|비\s*오는|눈\s*오는"
+)
+# '장면'은 방송 질의에서 클립·구간의 범용 지시어('~말한 장면')로도 쓰이므로,
+# 장면 어휘 사전 밖 자유 시각 묘사(SigLIP2)는 구체적 시각 외형 단서가 있을 때만 병행한다.
+STRONG_VISUAL_CUES = re.compile(
+    r"화면|모습|보이|사진|그림|클로즈업|비춰|비치|연단에서|"
+    r"(?:정장|양복|옷|셔츠|유니폼|제복|한복|외투|자켓|코트)(?:을|를)?\s*입은|"
+    r"손을\s*들고|들고\s*서|서\s*있|앉아\s*있|불타는|비\s*오는|눈\s*오는"
+)
 SCREEN_TEXT = text_search.SCREEN_TEXT
 HELP = re.compile(r"^\s*(안녕|하이|hello|hi)\b|도움말|사용법|뭘\s*할\s*수|무엇을\s*할\s*수|어떻게\s*(써|쓰)", re.I)
 FILLER = re.compile(r"(나오는|나온|들리는|울리는|보이는|찾아\s*줘|찾아\s*주세요|보여\s*줘|구간|부분|곳)")
@@ -103,6 +115,7 @@ def analyze(query):
     sound_cue = bool(SOUND_CUES.search(q)) or bool(
         audible and (AUDIBLE_VERBS.search(q) or VISUAL_CUES.search(q) or acting or bare))
     visual_cue = (bool(VISUAL_CUES.search(q)) or (bare and bool(scene_labels))) and not SCREEN_TEXT.search(original)
+    strong_visual_cue = bool(STRONG_VISUAL_CUES.search(q)) and not SCREEN_TEXT.search(original)
     reasons, routes = [], {}
 
     if HELP.search(original) and not (all_groups or scene_labels):
@@ -118,9 +131,9 @@ def analyze(query):
     if scene_labels and visual_cue:
         routes["scene"] = 1.0
         reasons.append(f"화면 단서 + 장면 어휘 {scene_labels}")
-    elif visual_cue and not sound_cue:
+    elif strong_visual_cue and not sound_cue:
         routes["scene_text"] = 0.6
-        reasons.append("화면 단서 → 장면 자유 묘사(SigLIP2) 병행")
+        reasons.append("구체적 시각 단서 → 장면 자유 묘사(SigLIP2) 병행")
 
     text_query = _strip(q, sound_groups if "sound" in routes else ()) if routes or negated else q
     if text_query:
@@ -132,6 +145,7 @@ def analyze(query):
     return {"kind": kind, "routes": routes, "reasons": reasons, "text_query": text_query, "route_query": q,
             "sound_groups": sound_groups if "sound" in routes else [], "scene_labels": scene_labels if "scene" in routes else [],
             "exclude_sound": sorted(negated), "require_all": "sound" in routes and "scene" in routes,
+            "strong_visual_cue": strong_visual_cue,
             "scope_words": text_search.query_tokens(rest) if rest else []}
 
 
@@ -181,70 +195,26 @@ def unified_search(con, query, top_k=10, video_ids=None):
     if st and st["status"] != "no_match" and per_route.get("text", {}).get("status") == "no_match":
         per_route["scene_text"] = {**st, "status": "needs_review", "results": [
             {**r, "needs_review": True, "match_kind": "시각 묘사 단독 근거(말·자막 확인 없음)"} for r in st["results"]]}
-    clusters = []
-    for route, res in per_route.items():
-        if res["status"] == "no_match":
-            continue
-        w = plan["routes"][route] * (SENSORY_REVIEW_WEIGHT if route != "text" and res["status"] != "ok" else 1.0)
-        for rank, r in enumerate(res["results"], 1):
-            contrib = w / (RRF_K + rank)
-            hit = next((c for c in clusters if c["video_id"] == r["video_id"]
-                        and r["start"] < c["end"] + MERGE_GAP and r["end"] > c["start"] - MERGE_GAP), None)
-            if hit is None:
-                hit = {"video_id": r["video_id"], "start": r["start"], "end": r["end"], "routes": {}, "base": r,
-                       "base_w": w, "evidence": []}
-                clusters.append(hit)
-            if route not in hit["routes"]:
-                hit["routes"][route] = {"rank": rank, "contrib": contrib, "status": res["status"]}
-                hit["evidence"] += [{**ev, "route": route} for ev in r.get("evidence", [])[:2]]
-                # 구간은 가장 무거운 경로의 결과 구간을 그대로 쓴다(합집합으로 키우면 이웃 결과가 연쇄 병합돼 수백 초로 번짐)
-                if w > hit["base_w"]:
-                    hit["base"], hit["base_w"] = r, w
-                    hit["start"], hit["end"] = r["start"], r["end"]
 
-    excluded = 0
-    if plan["exclude_sound"]:
-        marks = ",".join("?" * len(plan["exclude_sound"]))
-        kept = [c for c in clusters if not con.execute(
-            f"SELECT 1 FROM sound_event WHERE video_id=? AND label IN ({marks}) AND end > ? AND start < ? LIMIT 1",
-            (c["video_id"], *plan["exclude_sound"], c["start"], c["end"])).fetchone()]
-        excluded, clusters = len(clusters) - len(kept), kept
-
-    for c in clusters:
-        c["score"] = sum(v["contrib"] for v in c["routes"].values()) * (MULTI_BONUS if len(c["routes"]) > 1 else 1.0)
-        c["multi"] = len(c["routes"]) > 1
-    both = [c for c in clusters if {"sound", "scene"} <= set(c["routes"])]
-    if plan["require_all"] and both:
-        clusters = both
-    clusters.sort(key=lambda c: -c["score"])
-
-    results = []
-    for i, c in enumerate(clusters[:top_k], 1):
-        card = dict(c["base"])
-        card.update({
-            "rank": i, "start": c["start"], "end": c["end"],
-            "env_start": max(0.0, c["start"] - 2.0), "env_end": c["end"] + 2.0,
-            "score": round(c["score"] * RRF_K, 4),
-            "channels": sorted({ch for ch in card.get("channels", [])} | {"sound" for r in c["routes"] if r == "sound"}
-                               | {"visual" for r in c["routes"] if r.startswith("scene")}),
-            "match_kind": "복합 근거: " + " + ".join(ROUTE_LABEL[r] for r in c["routes"]) if c["multi"] else card.get("match_kind"),
-            "evidence": c["evidence"],
-            "routes": {r: v["rank"] for r, v in c["routes"].items()},
-            "needs_review": not (c["multi"] or any(v["status"] == "ok" for v in c["routes"].values())),
-        })
-        results.append(card)
-
-    if not results:
-        status = "no_match"
-    elif plan["require_all"] and not both:
-        status = "needs_review"
-    else:
-        status = "needs_review" if results[0]["needs_review"] else "ok"
+    # 5계층 프론티어 앙상블·보정·상충 검수 및 최종 결정 파이프라인
+    # L1 점수 보정·신뢰 삼분법 → L2 시간 겹침 할인 Dempster-Shafer 결합 →
+    # L3 연속 시간 밀도(HDI) 구간 정밀화 → L4 엔트로피 게이트 교차 인코더 앙상블 → L5 선택적 기권 게이트
+    l1 = decision_layers.calibrate_route_opinions(per_route, plan)
+    results, cluster_spans_by_rank, excluded, status = decision_layers.fuse_multimodal_clusters(
+        con, plan, per_route, l1, top_k=top_k, merge_gap=MERGE_GAP
+    )
+    arb = decision_layers.run_decision_layers(
+        con, query, plan, per_route, results, status,
+        cluster_spans_by_rank=cluster_spans_by_rank, l1_cache=l1,
+    )
+    status = arb["status"]
+    results = arb["results"]
     text_plan = per_route.get("text", {}).get("plan") or {}
     return {
         "query": query, "mode": "unified", "status": status, "plan": {**plan, "text_plan": text_plan, "excluded_by_sound": excluded},
         "route_results": {r: {"status": res["status"], "n": len(res["results"]), "elapsed_ms": res.get("elapsed_ms", 0)}
                           for r, res in per_route.items()},
+        "decision_report": arb["decision_report"],
         "tokens": per_route.get("text", {}).get("tokens", []),
         "results": results, "elapsed_ms": round((time.time() - t0) * 1000, 1),
     }

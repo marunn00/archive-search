@@ -66,13 +66,18 @@ def render_export_bar(res, key_prefix="main"):
         st.session_state["basket"] = {}
         st.rerun()
     base = res or {"query": "", "status": "ok", "results": items}
-    d1, d2, d3, d4, d5 = st.columns(5)
-    d1.download_button("EDL", export.edl(items), file_name="archive_search.edl", width="stretch", key=f"edl_{key_prefix}")
-    d2.download_button("OTIO", export.otio_json(items), file_name="archive_search.otio", width="stretch", key=f"otio_{key_prefix}")
-    d3.download_button("자막 SRT", export.srt(items), file_name="archive_search.srt", width="stretch", key=f"srt_{key_prefix}")
-    d4.download_button("결과 JSON", export.results_json(base, items), file_name="archive_search.json", width="stretch", key=f"json_{key_prefix}")
-    d5.download_button("묶음 ZIP", export.bundle_zip(base, items), file_name="archive_bundle.zip", mime="application/zip",
-                       width="stretch", key=f"zip_{key_prefix}")
+    row1 = st.columns(4)
+    row2 = st.columns(3)
+    row1[0].download_button("EDL", export.edl(items), file_name="archive_search.edl", width="stretch", key=f"edl_{key_prefix}")
+    row1[1].download_button("OTIO", export.otio_json(items), file_name="archive_search.otio", width="stretch", key=f"otio_{key_prefix}")
+    row1[2].download_button("FCPXML", export.fcpxml(items), file_name="archive_search.fcpxml", mime="application/xml",
+                            width="stretch", key=f"fcpxml_{key_prefix}")
+    row1[3].download_button("자막 SRT", export.srt(items), file_name="archive_search.srt", width="stretch", key=f"srt_{key_prefix}")
+    row2[0].download_button("큐시트 MD", export.cue_sheet_md(items, query=base.get("query", "")), file_name="cue_sheet.md",
+                            mime="text/markdown", width="stretch", key=f"cue_{key_prefix}")
+    row2[1].download_button("결과 JSON", export.results_json(base, items), file_name="archive_search.json", width="stretch", key=f"json_{key_prefix}")
+    row2[2].download_button("묶음 ZIP", export.bundle_zip(base, items), file_name="archive_bundle.zip", mime="application/zip",
+                            width="stretch", key=f"zip_{key_prefix}")
 
 
 def _nearest_keyframe(con, video_id, start_sec):

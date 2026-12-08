@@ -23,7 +23,37 @@ vid = st.selectbox("영상", [m["video_id"] for m in rows], key="browse_vid",
 m = next(x for x in rows if x["video_id"] == vid)
 url = m["url"]
 
-tab_shot, tab_sound, tab_ocr = st.tabs([f"장면 목록 ({m['n_shot']})", f"소리 타임라인 ({m['n_sev']})", f"화면 글자 ({m['n_ocr']})"])
+tab_shot, tab_sound, tab_ocr, tab_chap, tab_cross = st.tabs(
+    [f"장면 목록 ({m['n_shot']})", f"소리 타임라인 ({m['n_sev']})", f"화면 글자 ({m['n_ocr']})",
+     "자동 챕터·화자 전환", "교차모달·자막 분석"])
+
+
+def _items(data, *keys):
+    if isinstance(data, dict):
+        for k in keys:
+            if isinstance(data.get(k), list):
+                return data[k]
+        return []
+    return data or []
+
+
+def _link(start):
+    return f"[{tc(start)}]({ktv_source.source_link(url, start)})" if url else tc(start)
+
+
+def _line(it, title_keys):
+    s = it.get("start", it.get("start_sec", 0)) or 0
+    e = it.get("end", it.get("end_sec"))
+    title = next((str(it[k]) for k in title_keys if it.get(k)), "")
+    span = f"{_link(s)} ~ {tc(e)}" if e is not None else _link(s)
+    return f"- {span} · **{title}**" if title else f"- {span}"
+
+
+def _extra_table(items, skip):
+    rows = [{k: (v if isinstance(v, (int, float, str)) else str(v)) for k, v in it.items() if k not in skip}
+            for it in items]
+    if rows and rows[0]:
+        st.dataframe(rows, width="stretch", hide_index=True)
 
 with tab_shot:
     shots = scene_index.list_shots(con, vid)
@@ -75,3 +105,53 @@ with tab_ocr:
     st.caption(f"{len(shown)}/{len(ocr)}구간 · Apple Vision OCR(키프레임 2배 확대), 채널 로고 등 상시 표기는 제외")
     st.dataframe([{"시작": tc(o["start"]), "끝": tc(o["end"]), "화면 글자": o["text"]} for o in shown[:500]],
                  width="stretch", hide_index=True, height=420)
+
+with tab_chap:
+    import archive_intel
+    chapters = _items(archive_intel.detect_chapters(con, vid), "chapters", "items")
+    turns = _items(archive_intel.detect_speaker_turns(con, vid), "turns", "speaker_turns", "items")
+    st.caption("출처: 저장된 자막·음성·장면 색인에서 결정론 규칙으로 계산한 값입니다(LLM 생성 아님). "
+               "화자 전환은 음향 특징 변화로 구분한 것이라 실제 인물 이름을 뜻하지 않습니다.")
+    st.subheader(f"방송 챕터 ({len(chapters)})")
+    if not chapters:
+        st.info("자동으로 나눌 챕터가 없습니다.")
+    for c in chapters:
+        st.markdown(_line(c, ("title_hint", "title", "label", "summary", "text")))
+    if chapters:
+        with st.expander("챕터 세부 값"):
+            _extra_table(chapters, {"start", "end"})
+    st.subheader(f"음향 화자 전환 ({len(turns)})")
+    if not turns:
+        st.info("검출된 화자 전환이 없습니다.")
+    for t in turns[:300]:
+        st.markdown(_line(t, ("speaker", "label", "speaker_id")))
+    if turns:
+        with st.expander("화자 전환 세부 값"):
+            _extra_table(turns[:300], {"start", "end"})
+
+with tab_cross:
+    import archive_intel
+    cross = archive_intel.analyze_cross_modal(con, vid) or {}
+    st.caption("출처: 화면 글자(OCR)와 음성·자막 구간을 시간대별로 대조해 계산했습니다. 원본 세그먼트는 수정하지 않습니다.")
+    cats = cross.get("ocr_categories") or cross.get("categories") or cross.get("category_breakdown") or {}
+    st.subheader("화면 글자 분류")
+    if isinstance(cats, dict) and cats:
+        st.dataframe([{"분류": k, "건수": v if isinstance(v, (int, float, str)) else len(v)} for k, v in cats.items()],
+                     width="stretch", hide_index=True)
+    elif isinstance(cats, list) and cats:
+        st.dataframe(cats, width="stretch", hide_index=True)
+    else:
+        st.info("분류할 화면 글자가 없습니다.")
+    facts = _items(cross, "ocr_only_facts")
+    st.subheader(f"화면에만 뜬 정보 (발화 미언급) ({len(facts)})")
+    if not facts:
+        st.info("화면에만 나온 정보가 없습니다.")
+    for f in facts[:200]:
+        st.markdown(_line(f, ("ocr_text", "text", "fact", "value", "label")))
+    peaks = _items(cross, "highlight_peaks")
+    st.subheader(f"멀티모달 하이라이트 구간 ({len(peaks)})")
+    if not peaks:
+        st.info("검출된 하이라이트 구간이 없습니다.")
+    for p in peaks[:100]:
+        sc_v = p.get("score")
+        st.markdown(_line(p, ("headline", "label", "reason", "text", "title")) + (f" · 점수 {sc_v:.2f}" if isinstance(sc_v, (int, float)) else ""))

@@ -4,11 +4,13 @@
 """
 import io
 import json
+import os
 import sys
 import zipfile
 
 from common import connect, tc
 import model_hub
+import providers
 import rag_store
 import router
 
@@ -35,6 +37,53 @@ def main():
           and model_hub.resolve_spark_model_for_slot("query_expand", "spark_hybrid") == "qwen3.8-flash-next"
           and all(s["runtime_mode"] != "spark_remote" for s in m_hybrid["slots"] if not m_hybrid["spark"]["has_api_key"]),
           f"has_key={m_hybrid['spark']['has_api_key']}")
+
+    # 1b. 전문 모델 슬롯·프로바이더·Spark 레시피·오프라인 폴백
+    for prof in ("local_balanced", "spark_specialist", "spark_hybrid", "commercial_sota", "spark_27b", "spark_flash"):
+        check(f"M1b. 프로필 {prof} 등록 및 10슬롯 전문 모델 필드",
+              prof in model_hub.MODEL_PROFILES
+              and all(s.get("commercial_sota") and s.get("spark_specialist") and s.get("differentiator")
+                      for s in model_hub.get_model_matrix(prof)["slots"])
+              and len(model_hub.get_model_matrix(prof)["slots"]) == 10)
+
+    status = providers.provider_status()
+    ids = {p["id"] for p in status}
+    check("M1c. 프로바이더 7종 상태(비밀값 비노출)",
+          ids == {"spark", "gemini", "openai", "cohere", "twelvelabs", "elevenlabs", "upstage"}
+          and all(set(p) == {"id", "name", "env_key", "configured", "role", "models"} and isinstance(p["configured"], bool) for p in status),
+          f"configured={[p['id'] for p in status if p['configured']]}")
+
+    saved = {p["env_key"]: os.environ.pop(p["env_key"], None) for p in status}
+    try:
+        offline = [
+            providers.call_spark_chat("qwen3.8-27b", "s", "u"),
+            providers.call_gemini_generate("s", "u"),
+            providers.call_openai_chat("s", "u"),
+            providers.call_cohere_rerank("q", ["a", "b"]),
+            providers.build_twelvelabs_request("https://x/v.mp4"),
+            providers.build_elevenlabs_request("https://x/a.mp3"),
+            providers.build_upstage_ocr_request("https://x/i.png"),
+        ]
+        rr_off = model_hub.rerank_results_local("정신 응급 병상", router.unified_search(con, "정신 응급 병상", top_k=3)["results"],
+                                                top_n=3, allow_remote=True, profile="commercial_sota")
+        brief_off = model_hub.synthesize_rag_briefing("고령자 안부", router.unified_search(con, "고령자 안부", top_k=2)["results"],
+                                                      top_n=2, allow_remote=True, profile="commercial_sota")
+    finally:
+        for k, v in saved.items():
+            if v is not None:
+                os.environ[k] = v
+    check("M1d. 키 미설정 시 어댑터 ok=False 및 로컬 폴백",
+          all(o["ok"] is False and o["reason"] and "payload" in o for o in offline)
+          and rr_off["model"] == model_hub.RERANK_LOCAL_MODEL
+          and brief_off["provider_mode"] == "local_substitute",
+          f"rerank={rr_off['provider_mode']} briefing={brief_off['provider_mode']}")
+
+    recipes = providers.spark_deploy_recipes()
+    need = {"id", "name", "stage", "hf_repo", "local_dir", "download_cmd", "swap_profile", "gpu_util", "differentiator", "notes"}
+    check("M1e. Spark 배포 레시피(gpu_util <= 0.65)",
+          len(recipes) >= 9 and all(need <= set(r) and r["gpu_util"] <= 0.65 and "hf download" in r["download_cmd"]
+                                    and r["swap_profile"].startswith("sudo llm-swap") for r in recipes),
+          f"recipes={len(recipes)} max_util={max(r['gpu_util'] for r in recipes)}")
 
     # 2. 로컬 NLI 근거·상충 검증 (mDeBERTa-XNLI)
     res_kospi = router.unified_search(con, "주식 시장이 크게 떨어졌다", top_k=5)

@@ -1,6 +1,7 @@
 """통합 검색: 한 문장 → 질의 유형 분석 → 색인별 검색 → 융합(Router·Planner 구조)."""
 import streamlit as st
 
+import decision_layers
 import model_hub
 import router
 import workspace_agent
@@ -102,6 +103,32 @@ status_banner(res, {
     "no_match": "조건에 맞는 구간을 찾지 못했습니다.",
 })
 render_work_action_bar(con, hist_rec, query=query.strip(), key_prefix="uni")
+dr = res.get("decision_report")
+if dr:
+    with st.expander(f"최종 통합·상충 검수 리포트 — {dr['summary_ko']}", expanded=False):
+        op = dr.get("opinion") or {}
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("지지 / 반증 / 불확실", f"{op.get('belief', 0):.2f} / {op.get('disbelief', 0):.2f} / {op.get('uncertainty', 0):.2f}")
+        m2.metric("교차모달 상충(K)", f"{dr.get('conflict_mass', 0.0):.2f}")
+        m3.metric("순위 엔트로피(H) / 격차", f"{dr.get('ranking_entropy', 0.0):.2f} / {dr.get('margin_12', 0.0):.2f}")
+        m4.metric("구간 정밀화(HDI)", f"{dr.get('boundary_refined_count', 0)}건")
+        st.dataframe(
+            [{"계층": x["layer"], "판정·처리 요약": x["summary"]} for x in dr.get("layers", [])],
+            width="stretch",
+            hide_index=True,
+        )
+        if dr.get("resolutions_applied"):
+            st.caption("적용된 중재 규칙: " + " · ".join(dr["resolutions_applied"]))
+        top_cf = res["results"][0].get("conflicts", []) if res.get("results") else []
+        if top_cf:
+            st.dataframe(
+                [
+                    {"코드": c["code"], "항목": c["title"], "수준": c["severity"], "세부": c["detail"], "조치": c["resolution"]}
+                    for c in top_cf
+                ],
+                width="stretch",
+                hide_index=True,
+            )
 if st.session_state.get("show_evidence_detail", True):
     render_evidence_summary_panel(res, key_prefix="uni", expanded=False)
 
@@ -112,15 +139,40 @@ if res["results"]:
             "평소 검색은 저지연 로컬 검색(약 0.06초)으로 바로 보여 주고, 필요할 때만 DGX Spark 대치 로컬 모델"
             "(mDeBERTa-XNLI · bge-reranker-v2-m3 · 타임코드 근거 브리핑)을 실행합니다."
         )
-        b1, b2, b3 = st.columns(3)
+        profiles = list(model_hub.MODEL_PROFILES)
+        p1, p2 = st.columns([3, 2])
+        profile = p1.selectbox(
+            "실행 프로필", profiles, key="uni_profile",
+            index=profiles.index("local_balanced") if "local_balanced" in profiles else 0,
+            format_func=lambda k: (model_hub.MODEL_PROFILES[k].get("label", k)
+                                   if isinstance(model_hub.MODEL_PROFILES[k], dict) else k),
+        )
+        allow_remote = p2.toggle("원격 호출 허용", key="uni_remote",
+                                 help="끄면 어떤 프로필이든 로컬 대치 모델로만 실행합니다. 켜면 설정된 Spark·상용 API를 사용합니다.")
+        pslots = model_hub.get_model_matrix(profile)["slots"]
+        st.dataframe(
+            [{"기능": s["title"], "목표 특화 모델": s["spark_model"], "현재 로컬 대치": s["local_substitute"],
+              "모드": s["runtime_mode"]} for s in pslots],
+            width="stretch", hide_index=True, height=180,
+        )
+        st.caption(f"선택 프로필 `{profile}` · 원격 호출 {'허용' if allow_remote else '차단(로컬 대치)'}")
+        b1, b2, b3, b4 = st.columns(4)
         if b1.button("NLI 근거 검증", key="uni_nli_btn", width="stretch"):
-            with st.spinner("로컬 NLI(mDeBERTa-XNLI)로 상위 5건 근거 일치도를 검증 중…"):
-                st.session_state["uni_nli"] = (q_key, model_hub.verify_results_nli(q_key, res["results"], top_n=5))
+            with st.spinner("NLI로 상위 5건 근거 일치도를 검증 중…"):
+                st.session_state["uni_nli"] = (q_key, model_hub.verify_results_nli(
+                    q_key, res["results"], top_n=5, allow_remote=allow_remote, profile=profile))
         if b2.button("정밀 재정렬", key="uni_rerank_btn", width="stretch"):
-            with st.spinner("로컬 교차 인코더(bge-reranker-v2-m3)로 상위 10건을 재정렬 중…"):
-                st.session_state["uni_rerank"] = (q_key, model_hub.rerank_results_local(q_key, res["results"], top_n=10))
+            with st.spinner("교차 인코더로 상위 10건을 재정렬 중…"):
+                st.session_state["uni_rerank"] = (q_key, model_hub.rerank_results_local(
+                    q_key, res["results"], top_n=10, allow_remote=allow_remote, profile=profile))
         if b3.button("RAG 근거 브리핑", key="uni_brief_btn", width="stretch"):
-            st.session_state["uni_brief"] = (q_key, model_hub.synthesize_rag_briefing(q_key, res["results"], top_n=5))
+            st.session_state["uni_brief"] = (q_key, model_hub.synthesize_rag_briefing(
+                q_key, res["results"], top_n=5, allow_remote=allow_remote, profile=profile))
+        if b4.button("L5 심층 최종 판정", key="uni_adj_btn", width="stretch"):
+            with st.spinner("Layer 5 폐쇄형 최종 판정 실행 중…"):
+                st.session_state["uni_adj"] = (q_key, decision_layers.adjudicate_deep(
+                    q_key, res["results"], decision_report=res.get("decision_report"),
+                    top_n=5, allow_remote=allow_remote, profile=profile))
 
         nli_pack = st.session_state.get("uni_nli")
         if nli_pack and nli_pack[0] == q_key:
@@ -174,5 +226,26 @@ if res["results"]:
                 f"브리핑 모드: `{br['provider_mode']}` (Spark 대상 `{br['target_spark_model']}` · {br['elapsed_ms']}ms)"
             )
             st.markdown(br["briefing_md"])
+
+        adj_pack = st.session_state.get("uni_adj")
+        if adj_pack and adj_pack[0] == q_key:
+            adj = adj_pack[1]
+            st.caption(
+                f"Layer 5 판정: **{adj['verdict_ko']}** ({adj['elapsed_ms']}ms · "
+                f"supported {adj['counts']['supported']} / conflicted {adj['counts']['conflicted']} / "
+                f"insufficient {adj['counts']['insufficient']} · 인젝션 중화 {adj['sanitized_count']}건)"
+            )
+            st.dataframe(
+                [
+                    {"순위": x["rank"], "구간": x["timecode"], "폐쇄형 판정": x["schema_label"],
+                     "일치": x["entailment"], "상충": x["contradiction"],
+                     "결합 지지": x.get("fused_belief", "-"), "결합 상충K": x.get("nli_conflict_k", "-"),
+                     "감지 코드": ",".join(x["conflicts"]) or "-",
+                     "대표 문장": x["headline_sentence"]}
+                    for x in adj["items"]
+                ],
+                width="stretch",
+                hide_index=True,
+            )
 
 render_results(con, res, "uni")

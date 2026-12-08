@@ -22,6 +22,7 @@ import requests
 
 from common import FACET_META, tc
 import index
+import providers
 import router
 import search as text_search
 
@@ -44,6 +45,16 @@ SPARK_MODELS = {
 }
 
 MODEL_PROFILES = {
+    "spark_specialist": {
+        "label": "DGX Spark 전문 모델 (슬롯별 카테고리 특화)",
+        "desc": "슬롯마다 Qwen3-VL·Qwen3-ASR·BGE-M3·Audio-Flamingo 등 전문 오픈 가중치를 배치하고 미연결 시 로컬로 대치합니다.",
+        "remote_enabled": True,
+    },
+    "commercial_sota": {
+        "label": "상용 SOTA API (Gemini·Cohere·OpenAI·TwelveLabs·ElevenLabs·Upstage)",
+        "desc": "키가 설정된 상용 API를 슬롯별로 사용하고 미설정·오류 시 로컬로 대치합니다.",
+        "remote_enabled": True,
+    },
     "local_balanced": {
         "label": "로컬 대치 기본 (오프라인·저지연)",
         "desc": "현재 PC의 로컬 모델과 결정론 엔진으로 모든 기능을 즉시 실행합니다(원격 호출 0회).",
@@ -185,6 +196,62 @@ TASK_SLOTS: tuple[dict[str, Any], ...] = (
 )
 
 
+_SPECIALISTS: dict[str, dict[str, str]] = {
+    "text_embed": {
+        "commercial_sota": "Gemini Embedding 2",
+        "spark_specialist": "BGE-M3 (밀집·희소·다중벡터)",
+        "differentiator": "다국어 통합 임베딩으로 한국어 의미 검색 재현율 향상",
+    },
+    "evidence_verify": {
+        "commercial_sota": "Gemini 2.5 Pro",
+        "spark_specialist": "Qwen3.8-27B 262K",
+        "differentiator": "장문 컨텍스트에서 다중 클립 상충·부재 판정",
+    },
+    "rerank": {
+        "commercial_sota": "Cohere Rerank 3.5",
+        "spark_specialist": "BGE-M3 + bge-reranker-v2-m3",
+        "differentiator": "다국어 교차 인코더 재정렬로 상위 순위 정밀화",
+    },
+    "query_expand": {
+        "commercial_sota": "OpenAI GPT-4.1",
+        "spark_specialist": "Qwen3.8-Flash-Next 125B MoE FP4",
+        "differentiator": "구조화 JSON 질의 분해 고속 처리",
+    },
+    "rag_enrich": {
+        "commercial_sota": "Gemini 2.5 Pro",
+        "spark_specialist": "Qwen3.8-Flash-Next 125B MoE FP4",
+        "differentiator": "대량 청크 태그·요약 일괄 생성",
+    },
+    "rag_briefing": {
+        "commercial_sota": "Gemini 2.5 Pro",
+        "spark_specialist": "Qwen3.8-27B 262K",
+        "differentiator": "수 시간 분량 클립 교차 종합 후 타임코드 코드 검증",
+    },
+    "asr_transcribe": {
+        "commercial_sota": "ElevenLabs Scribe v2/v3",
+        "spark_specialist": "Qwen3-ASR-1.7B + pyannote Community-1",
+        "differentiator": "화자 분리·단어 단위 타임스탬프 전사",
+    },
+    "asr_postcheck": {
+        "commercial_sota": "OpenAI GPT-4.1",
+        "spark_specialist": "Qwen3.8-Flash-Next 125B MoE FP4",
+        "differentiator": "고유명사·전문용어 오인식 교정안 대량 제안",
+    },
+    "sound_audio": {
+        "commercial_sota": "TwelveLabs Marengo 3.5",
+        "spark_specialist": "Audio-Flamingo-Next",
+        "differentiator": "소리 이벤트·음악 이해와 영상 연계 검색",
+    },
+    "vision_ocr": {
+        "commercial_sota": "Upstage Document Parse",
+        "spark_specialist": "Qwen3-VL-8B + PP-OCRv5 + PaddleOCR-VL",
+        "differentiator": "장면 이해와 한국어 화면 글자·표 파싱",
+    },
+}
+
+TASK_SLOTS = tuple({**s, **_SPECIALISTS[s["slot"]]} for s in TASK_SLOTS)
+
+
 def active_profile(profile: str | None = None) -> str:
     p = (profile or os.environ.get("ARCHIVE_MODEL_PROFILE") or "local_balanced").strip()
     return p if p in MODEL_PROFILES else "local_balanced"
@@ -213,7 +280,7 @@ def is_repo_cached(repo_id: str | None) -> bool:
 
 def resolve_spark_model_for_slot(slot: str, profile: str | None = None) -> str | None:
     prof = active_profile(profile)
-    if prof == "local_balanced":
+    if prof in ("local_balanced", "commercial_sota"):
         return None
     slot_info = next((s for s in TASK_SLOTS if s["slot"] == slot), None)
     if not slot_info or slot_info["mode"] == "active_local":
@@ -222,7 +289,7 @@ def resolve_spark_model_for_slot(slot: str, profile: str | None = None) -> str |
         return "qwen3.8-27b"
     if prof == "spark_flash":
         return "qwen3.8-flash-next"
-    # spark_hybrid
+    # spark_hybrid, spark_specialist
     return slot_info["spark_model"] if slot_info["spark_model"] in SPARK_MODELS else "qwen3.8-27b"
 
 
@@ -241,6 +308,9 @@ def get_model_matrix(profile: str | None = None) -> dict[str, Any]:
             "title": s["title"],
             "spark_model": s["spark_model"],
             "spark_strength": s["spark_strength"],
+            "commercial_sota": s["commercial_sota"],
+            "spark_specialist": s["spark_specialist"],
+            "differentiator": s["differentiator"],
             "local_substitute": s["local_substitute"],
             "local_cached": cached,
             "runtime_mode": "spark_remote" if using_remote else ("active_local" if s["mode"] == "active_local" else "local_substitute"),
@@ -447,8 +517,10 @@ def rerank_results_local(
     query: str,
     results: list[dict[str, Any]],
     top_n: int = 10,
+    allow_remote: bool = False,
+    profile: str | None = None,
 ) -> dict[str, Any]:
-    """검색 상위 후보를 로컬 교차 인코더(bge-reranker-v2-m3)로 정밀 재정렬한다(원본 점수는 보존)."""
+    """검색 상위 후보를 재정렬한다. commercial_sota+Cohere 키가 있으면 Cohere Rerank 3.5, 아니면 로컬 bge-reranker-v2-m3."""
     t0 = time.time()
     if len(results) <= 1:
         return {
@@ -462,11 +534,28 @@ def rerank_results_local(
 
     head = copy.deepcopy(results[: max(1, int(top_n))])
     tail = copy.deepcopy(results[len(head):])
-    tok, model, device = _reranker_model()
     docs = [
         (r.get("headline_sentence") or r.get("text") or r.get("title") or "")[:600]
         for r in head
     ]
+    if allow_remote and active_profile(profile) == "commercial_sota":
+        remote = providers.call_cohere_rerank(query, docs, top_n=len(docs))
+        if remote.get("ok") and len(remote["results"]) == len(docs):
+            for item in remote["results"]:
+                r = head[item["index"]]
+                r["orig_rank"] = item["index"] + 1
+                r["orig_score"] = r.get("score")
+                r["rerank_score"] = round(item["score"], 4)
+                r["rerank_model"] = remote["model"]
+            head.sort(key=lambda x: x["rerank_score"], reverse=True)
+            return {
+                "model": remote["model"],
+                "provider_mode": "commercial_remote",
+                "target_spark_model": "qwen3.8-flash-next",
+                "results": head + tail,
+                "elapsed_ms": round((time.time() - t0) * 1000, 1),
+            }
+    tok, model, device = _reranker_model()
     enc = tok([query] * len(docs), docs, padding=True, truncation=True, max_length=384, return_tensors="pt").to(device)
     with torch.no_grad():
         logits = model(**enc).logits.view(-1).detach().cpu().tolist()
@@ -583,6 +672,15 @@ def enrich_rag_chunk(chunk: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+_TC_RE = re.compile(r"(?<!\d)\d+:\d+(?::\d+)*(?:\.\d+)?(?!\d)")
+
+
+def _timecodes_grounded(text: str, allowed: set[str]) -> bool:
+    """원격 브리핑이 인용한 타임코드가 모두 입력 클립의 구간 경계이고 최소 1개 인용했는지 검사한다."""
+    found = _TC_RE.findall(text)
+    return bool(found) and all(t in allowed for t in found)
+
+
 def synthesize_rag_briefing(
     query: str,
     results: list[dict[str, Any]],
@@ -660,12 +758,22 @@ def synthesize_rag_briefing(
     active_model = "local_grounded_briefing"
     briefing_md = None
 
-    if allow_remote and active_profile(profile) != "local_balanced":
-        remote = call_spark_chat(target_spark, sys_prompt, user_prompt, max_tokens=600)
-        if remote.get("ok") and remote.get("text"):
-            provider_mode = "spark_remote"
-            active_model = target_spark
-            briefing_md = remote["text"].strip()
+    prof = active_profile(profile)
+    if allow_remote and prof != "local_balanced":
+        if prof == "commercial_sota":
+            attempts = [
+                ("commercial_remote", "gemini-2.5-pro", lambda: providers.call_gemini_generate(sys_prompt, user_prompt)),
+                ("commercial_remote", "gpt-4.1-mini", lambda: providers.call_openai_chat(sys_prompt, user_prompt)),
+            ]
+        else:
+            attempts = [("spark_remote", target_spark, lambda: call_spark_chat(target_spark, sys_prompt, user_prompt, max_tokens=600))]
+        allowed = {tc(c["start"]) for c in citations} | {tc(c["end"]) for c in citations}
+        for mode, model_name, call in attempts:
+            remote = call()
+            text = (remote.get("text") or "").strip() if remote.get("ok") else ""
+            if text and _timecodes_grounded(text, allowed):
+                provider_mode, active_model, briefing_md = mode, model_name, text
+                break
 
     if briefing_md is None:
         lines = [

@@ -2,6 +2,7 @@
 import streamlit as st
 
 import model_hub
+import providers
 import rag_store
 from ui.state import get_con, scope
 
@@ -73,16 +74,25 @@ if up and st.button("무결성 검증 후 병합", width="stretch"):
 
 st.divider()
 st.subheader("모델 역할 배치 · DGX Spark ↔ 로컬 대치")
-matrix = model_hub.get_model_matrix()
+_profiles = list(model_hub.MODEL_PROFILES)
+_sel = st.selectbox(
+    "미리 볼 프로필", _profiles, key="stor_profile",
+    index=_profiles.index("spark_specialist") if "spark_specialist" in _profiles else 0,
+    format_func=lambda k: (model_hub.MODEL_PROFILES[k].get("label", k)
+                           if isinstance(model_hub.MODEL_PROFILES[k], dict) else k),
+)
+matrix = model_hub.get_model_matrix(_sel)
 spark_state = "API 키 연결됨" if matrix["spark"]["has_api_key"] else "오프라인 로컬 대치 (SPARK_API_KEY 미설정)"
-st.caption(f"활성 프로필: **{matrix['profile_meta']['label']}** · Spark 상태: {spark_state}")
+st.caption(f"미리보기 프로필: **{matrix['profile_meta']['label']}** · Spark 상태: {spark_state}")
 st.dataframe(
     [
         {
             "영역": s["area"],
             "기능": s["title"],
-            "DGX Spark 대상": s["spark_model"],
-            "로컬 대치 모델": s["local_substitute"],
+            "상용 SOTA": s["commercial_sota"],
+            "DGX Spark 특화": s["spark_specialist"],
+            "현재 로컬 대치": s["local_substitute"],
+            "차별점": s["differentiator"],
             "캐시": "준비됨" if s["local_cached"] else "미설치",
             "모드": s["runtime_mode"],
         }
@@ -91,6 +101,33 @@ st.dataframe(
     width="stretch",
     hide_index=True,
 )
+
+st.subheader("연결된 프로바이더")
+_prov = providers.provider_status()
+st.dataframe(
+    [
+        {
+            "프로바이더": p["name"],
+            "상태": "연결됨" if p["configured"] else "키 없음",
+            "환경변수": p["env_key"],
+            "역할": p["role"],
+            "모델": ", ".join(p["models"]) if isinstance(p["models"], (list, tuple)) else str(p["models"]),
+        }
+        for p in _prov
+    ],
+    width="stretch",
+    hide_index=True,
+)
+
+with st.expander("DGX Spark 특화 모델 다운로드·교체 레시피", expanded=False):
+    st.caption("명령은 Spark 본체 터미널에서 실행합니다. 각 코드 블록 오른쪽 위 복사 버튼으로 복사하세요.")
+    for rc in providers.spark_deploy_recipes():
+        st.markdown(f"**{rc['name']}** · `{rc['stage']}` · `{rc['hf_repo']}`")
+        st.caption(f"차별점: {rc['differentiator']} · GPU 점유 {rc['gpu_util']} · 저장 위치 `{rc['local_dir']}`"
+                   + (f" · {rc['notes']}" if rc.get("notes") else ""))
+        st.code(rc["download_cmd"], language="bash")
+        if rc.get("swap_profile"):
+            st.code(rc["swap_profile"], language="bash")
 
 st.subheader("음성(ASR) 환각·오인식 사후 진단 (원본 불변)")
 st.caption("원본 자막·음성 테이블(segment)을 건드리지 않고 반복 환각과 별칭·오인식 검수 후보만 추출합니다.")

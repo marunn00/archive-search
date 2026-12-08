@@ -139,6 +139,60 @@ def otio_json(results, name="ARCHIVE_SEARCH", fps=30.0):
     return json.dumps(doc, ensure_ascii=False, indent=2)
 
 
+def fcpxml(results, title="ARCHIVE_SEARCH", fps=30):
+    """Final Cut Pro X Markup Language 1.10 타임라인(클립 + 마커/노트)."""
+    from xml.sax.saxutils import escape, quoteattr
+    fps = int(fps)
+
+    def t(sec):
+        return f"{int(round(max(0.0, sec) * fps))}/{fps}s"
+
+    clips, total = [], 0.0
+    assets = []
+    for i, r in enumerate(results, 1):
+        s, e = float(r["env_start"]), float(r["env_end"])
+        dur = max(0.1, e - s)
+        src = r.get("path") or r.get("url") or r["video_id"]
+        name = f"#{i} {r['video_id']} {tc(s)}"
+        head = r.get("headline_sentence") or r.get("title", "")
+        ents = ", ".join(v for vs in (r.get("entities") or {}).values() for v in (vs if isinstance(vs, list) else [vs]))
+        note = f"{head} | 개체: {ents} | 채널: {','.join(r.get('channels') or [])} | 출처: {r.get('url') or ''}"
+        assets.append(
+            f'<asset id="r{i + 1}" name={quoteattr(r["video_id"])} start="0s" duration="{t(e)}" hasVideo="1" hasAudio="1" '
+            f'format="r1"><media-rep kind="original-media" src={quoteattr(str(src))}/></asset>')
+        hs = float(r.get("headline_start", s) or s)
+        mk = min(max(hs - s, 0.0), dur - 1.0 / fps)
+        clips.append(
+            f'<asset-clip ref="r{i + 1}" name={quoteattr(name)} offset="{t(total)}" start="{t(s)}" duration="{t(dur)}" '
+            f'format="r1" tcFormat="NDF"><note>{escape(note)}</note>'
+            f'<marker start="{t(s + mk)}" duration="1/{fps}s" value={quoteattr(head[:80])} note={quoteattr(note[:200])}/>'
+            f'</asset-clip>')
+        total += dur
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>\n<fcpxml version="1.10">\n<resources>'
+        f'<format id="r1" name="FFVideoFormat1080p{fps}" frameDuration="1/{fps}s" width="1920" height="1080"/>'
+        + "".join(assets)
+        + f'</resources>\n<library><event name={quoteattr(title)}><project name={quoteattr(title)}>'
+        f'<sequence format="r1" duration="{t(total)}" tcStart="0s" tcFormat="NDF"><spine>'
+        + "".join(clips) + "</spine></sequence></project></event></library>\n</fcpxml>\n")
+
+
+def cue_sheet_md(results, query=""):
+    """방송 러프컷 큐시트(마크다운 표)."""
+    def cell(x):
+        return str(x or "").replace("|", "/").replace("\n", " ").strip()
+
+    lines = ["# 러프컷 큐시트", "", f"- 검색어: {cell(query) or '-'}", f"- 클립 수: {len(results)}", "",
+             "| # | 영상 | 시작 | 끝 | 길이(초) | 헤드라인 | 개체 | 채널 |", "|---|---|---|---|---|---|---|---|"]
+    for i, r in enumerate(results, 1):
+        ents = ", ".join(v for vs in (r.get("entities") or {}).values() for v in (vs if isinstance(vs, list) else [vs]))
+        lines.append(
+            f"| {i} | {cell(r['video_id'])} | {tc(r['env_start'])} | {tc(r['env_end'])} | "
+            f"{max(0.0, r['env_end'] - r['env_start']):.1f} | {cell(r.get('headline_sentence') or r.get('title'))[:80]} | "
+            f"{cell(ents)[:60]} | {cell(','.join(r.get('channels') or []))} |")
+    return "\n".join(lines) + "\n"
+
+
 def _srt_time(sec):
     ms = int(round(max(sec, 0) * 1000))
     return f"{ms // 3600000:02d}:{ms // 60000 % 60:02d}:{ms // 1000 % 60:02d},{ms % 1000:03d}"
@@ -189,6 +243,8 @@ def bundle_zip(res, results_override=None) -> bytes:
         zf.writestr("timeline.edl", edl(items))
         zf.writestr("timeline.otio", otio_json(items))
         zf.writestr("subtitles.srt", srt(items))
+        zf.writestr("timeline.fcpxml", fcpxml(items))
+        zf.writestr("cue_sheet.md", cue_sheet_md(items, res.get("query", "")))
         rag_lines = [
             json.dumps({
                 "video_id": r["video_id"],
