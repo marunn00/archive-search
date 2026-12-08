@@ -21,6 +21,7 @@ import numpy as np
 from common import DB_PATH, FACET_META, FACET_ORDER, KEYFRAME_DIR, log_run, tc
 import entities
 import index
+import model_hub
 import search
 
 SCHEMA_VERSION = "archive-ragpack-v2"
@@ -272,7 +273,7 @@ def build_rag_chunks(con, video_ids=None):
             else ""
         )
         raw_ids = json.loads(s["seg_ids_json"])
-        chunks.append({
+        chunk = {
             "chunk_id": f"{vid}:S{sid}",
             "schema_version": SCHEMA_VERSION,
             "video_id": vid,
@@ -296,7 +297,9 @@ def build_rag_chunks(con, video_ids=None):
             "raw_segments": [seg_map[x] for x in raw_ids if x in seg_map],
             "source_rule": s["source_rule"],
             "embedding_model": index.EMB_MODEL,
-        })
+        }
+        chunk.update(model_hub.enrich_rag_chunk(chunk))
+        chunks.append(chunk)
     return chunks
 
 
@@ -381,10 +384,23 @@ def export_ragpack_zip(con, video_ids=None) -> bytes:
         **frame_files,
     }
 
+    matrix = model_hub.get_model_matrix()
     manifest = {
         "schema_version": SCHEMA_VERSION,
         "created_at": datetime.now(timezone.utc).isoformat(),
         "embedding_model": index.EMB_MODEL,
+        "model_profile": {
+            "profile": matrix["profile"],
+            "slots": [
+                {
+                    "slot": s["slot"],
+                    "active_model": s["active_model"],
+                    "target_spark_model": s["spark_model"],
+                    "runtime_mode": s["runtime_mode"],
+                }
+                for s in matrix["slots"]
+            ],
+        },
         "counts": {
             "media": len(media_rows),
             "raw_segments": len(seg_rows),

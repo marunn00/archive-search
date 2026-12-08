@@ -1,6 +1,7 @@
 """RAG·색인 저장소: 저장 건전성 검수 · 자동 보완 · RAG 청크/이식형 패키지(v2) 내보내기 · 팀원 패키지 병합."""
 import streamlit as st
 
+import model_hub
 import rag_store
 from ui.state import get_con, scope
 
@@ -69,3 +70,40 @@ if up and st.button("무결성 검증 후 병합", width="stretch"):
         except Exception as e:
             s.update(label="병합 실패", state="error")
             st.error(str(e))
+
+st.divider()
+st.subheader("모델 역할 배치 · DGX Spark ↔ 로컬 대치")
+matrix = model_hub.get_model_matrix()
+spark_state = "API 키 연결됨" if matrix["spark"]["has_api_key"] else "오프라인 로컬 대치 (SPARK_API_KEY 미설정)"
+st.caption(f"활성 프로필: **{matrix['profile_meta']['label']}** · Spark 상태: {spark_state}")
+st.dataframe(
+    [
+        {
+            "영역": s["area"],
+            "기능": s["title"],
+            "DGX Spark 대상": s["spark_model"],
+            "로컬 대치 모델": s["local_substitute"],
+            "캐시": "준비됨" if s["local_cached"] else "미설치",
+            "모드": s["runtime_mode"],
+        }
+        for s in matrix["slots"]
+    ],
+    width="stretch",
+    hide_index=True,
+)
+
+st.subheader("음성(ASR) 환각·오인식 사후 진단 (원본 불변)")
+st.caption("원본 자막·음성 테이블(segment)을 건드리지 않고 반복 환각과 별칭·오인식 검수 후보만 추출합니다.")
+if st.button("ASR 사후 진단 실행 (읽기 전용)", key="asr_diag_btn"):
+    st.session_state["asr_diag"] = model_hub.diagnose_asr_segments(con, scope())
+diag = st.session_state.get("asr_diag")
+if diag:
+    dc = diag["counts"]
+    st.info(
+        f"총 {diag['scanned_segments']:,}개 구간 점검 ({diag['elapsed_ms']}ms) · "
+        f"반복 환각 {dc['hallucinations']}건 · 초단문 잡음 {dc['noisy_fragments']}건 · 오인식 후보 {dc['typo_candidates']}건"
+    )
+    if diag["hallucinations"]:
+        st.dataframe(diag["hallucinations"], width="stretch", hide_index=True)
+    if diag["typo_candidates"]:
+        st.dataframe(diag["typo_candidates"][:20], width="stretch", hide_index=True)

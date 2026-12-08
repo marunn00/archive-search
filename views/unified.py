@@ -1,6 +1,7 @@
 """통합 검색: 한 문장 → 질의 유형 분석 → 색인별 검색 → 융합(Router·Planner 구조)."""
 import streamlit as st
 
+import model_hub
 import router
 import workspace_agent
 from common import tc
@@ -103,4 +104,75 @@ status_banner(res, {
 render_work_action_bar(con, hist_rec, query=query.strip(), key_prefix="uni")
 if st.session_state.get("show_evidence_detail", True):
     render_evidence_summary_panel(res, key_prefix="uni", expanded=False)
+
+if res["results"]:
+    q_key = query.strip()
+    with st.expander("로컬 대치 모델 심층 기능 — 근거 검증 · 정밀 재정렬 · RAG 브리핑", expanded=False):
+        st.caption(
+            "평소 검색은 저지연 로컬 검색(약 0.06초)으로 바로 보여 주고, 필요할 때만 DGX Spark 대치 로컬 모델"
+            "(mDeBERTa-XNLI · bge-reranker-v2-m3 · 타임코드 근거 브리핑)을 실행합니다."
+        )
+        b1, b2, b3 = st.columns(3)
+        if b1.button("NLI 근거 검증", key="uni_nli_btn", width="stretch"):
+            with st.spinner("로컬 NLI(mDeBERTa-XNLI)로 상위 5건 근거 일치도를 검증 중…"):
+                st.session_state["uni_nli"] = (q_key, model_hub.verify_results_nli(q_key, res["results"], top_n=5))
+        if b2.button("정밀 재정렬", key="uni_rerank_btn", width="stretch"):
+            with st.spinner("로컬 교차 인코더(bge-reranker-v2-m3)로 상위 10건을 재정렬 중…"):
+                st.session_state["uni_rerank"] = (q_key, model_hub.rerank_results_local(q_key, res["results"], top_n=10))
+        if b3.button("RAG 근거 브리핑", key="uni_brief_btn", width="stretch"):
+            st.session_state["uni_brief"] = (q_key, model_hub.synthesize_rag_briefing(q_key, res["results"], top_n=5))
+
+        nli_pack = st.session_state.get("uni_nli")
+        if nli_pack and nli_pack[0] == q_key:
+            nli = nli_pack[1]
+            sm = nli["summary"]
+            st.caption(
+                f"NLI 검증 완료 ({nli['elapsed_ms']}ms · 로컬 대치 `{nli['model']}` → Spark 대상 `{nli['target_spark_model']}`) · "
+                f"일치 {sm['supported']} / 부분 {sm['partial']} / 약함·상충 {sm['weak_or_conflict']}"
+            )
+            st.dataframe(
+                [
+                    {
+                        "순위": x["rank"],
+                        "구간": x["timecode"],
+                        "판정": x["verdict"],
+                        "일치": x["entailment"],
+                        "상충": x["contradiction"],
+                        "대표 문장": x["headline_sentence"][:55],
+                    }
+                    for x in nli["items"]
+                ],
+                width="stretch",
+                hide_index=True,
+            )
+
+        rr_pack = st.session_state.get("uni_rerank")
+        if rr_pack and rr_pack[0] == q_key:
+            rr = rr_pack[1]
+            st.caption(
+                f"정밀 재정렬 완료 ({rr['elapsed_ms']}ms · 로컬 대치 `{rr['model']}` → Spark 대상 `{rr['target_spark_model']}`)"
+            )
+            st.dataframe(
+                [
+                    {
+                        "새 순위": idx,
+                        "기존": x.get("orig_rank", idx),
+                        "재정렬 점수": x.get("rerank_score", "-"),
+                        "구간": f"{tc(x['start'])}~{tc(x['end'])}",
+                        "대표 문장": (x.get("headline_sentence") or "")[:55],
+                    }
+                    for idx, x in enumerate(rr["results"][:10], 1)
+                ],
+                width="stretch",
+                hide_index=True,
+            )
+
+        br_pack = st.session_state.get("uni_brief")
+        if br_pack and br_pack[0] == q_key:
+            br = br_pack[1]
+            st.caption(
+                f"브리핑 모드: `{br['provider_mode']}` (Spark 대상 `{br['target_spark_model']}` · {br['elapsed_ms']}ms)"
+            )
+            st.markdown(br["briefing_md"])
+
 render_results(con, res, "uni")

@@ -121,8 +121,20 @@ cd archive-search
 | `audio_search.py` · `sound_search.py` | 음향 지문·Log-Mel 1초 정밀 매칭, AST 소리 이벤트·CLAP 소리 검색 |
 | `scene_index.py` · `router.py` | 컷·장면 속성·화면 글자 색인, 통합 질의 분석·가중 RRF 융합 |
 | `workspace_agent.py` | 프로즌 베이스 스냅샷·잠금, 작업 기록·기억함, 자율 조정 위임 에이전트 |
-| `assets.py` · `rag_store.py` · `export.py` | 자료 보관함, `.ragpack.zip` v2·JSONL 이식 저장, 클립·EDL·OTIO 내보내기 |
-| `verify.py` · `verify_multimodal.py` · `ui_audit.py` | 전체 기능·멀티모달·위임·이미지·12개 화면 자동 회귀 검수 |
+| `assets.py` · `rag_store.py` · `export.py` | 자료 보관함, `.ragpack.zip` v2·JSONL 이식 저장(강화 메타·모델 프로필 포함), 클립·EDL·OTIO 내보내기 |
+| `model_hub.py` | DGX Spark(`qwen3.8-27b`·`qwen3.8-flash-next`) ↔ 로컬 대치(mDeBERTa-XNLI·bge-reranker·브리핑·ASR 진단) 허브 |
+| `verify.py` · `verify_multimodal.py` · `verify_models.py` · `ui_audit.py` | 전체 기능·멀티모달·모델 허브·12개 화면 자동 회귀 검수 |
+| `eval_v2.py` · `gold_set_v2.csv` · `bench_models.py` | 32문항 검색 기준선·오타/환각/거절 평가 및 임베딩·리랭커 벤치마크 |
 | `AGENTS.md` | 원본 불변·결정론적 시간 계산·회귀 함정 16개 운영 지침 |
+
+---
+
+## 모델 역할 배치 · DGX Spark ↔ 로컬 대치
+
+기본 실행은 외부 서버나 API 키 없이 로컬 모델과 결정론 엔진(`ARCHIVE_MODEL_PROFILE=local_balanced`)으로 즉시 동작합니다. 팀 공용 DGX Spark 서버(OpenAI 호환 `/v1`)를 연결할 때는 환경 변수(`ARCHIVE_MODEL_PROFILE=spark_hybrid`, `SPARK_API_KEY`, 선택 `SPARK_BASE_URL`)만 설정하면 동일 인터페이스로 전환되며, 미연결 시 로컬 대치 모델로 자동 폴백합니다.
+
+- **장문 추론·근거 검증·브리핑**: DGX Spark `qwen3.8-27b` (262K) ↔ 로컬 대치 `mDeBERTa-v3-base-xnli` + 타임코드 강제 인용 브리핑
+- **질의 확장·정밀 재정렬·RAG 청크 강화·ASR 사후 진단**: DGX Spark `qwen3.8-flash-next` (125B MoE FP4) ↔ 로컬 대치 `bge-reranker-v2-m3` + 결정론 7축/발음유사/환각 진단기
+- **임베딩·음성 전사·소리·시각**: 로컬 전용 유지(`multilingual-e5-small`, `mlx-whisper large-v3-turbo`, `AST`/`CLAP`, `SigLIP2` + Apple Vision)
 
 
